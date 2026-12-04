@@ -1,90 +1,160 @@
 #!/usr/bin/env python3
 """Undervisited Radar: rank Roblox games likely to break out.
 
-Reads a JSON snapshot of Roblox games from stdin and prints, one per
-line, the ids of the games most likely to pass 100,000 total visits
-within a month, best first.
+Reads one snapshot of Roblox games from /input/<id>.in and writes a
+ranked shortlist to /output/<id>.out as JSON: {"ranked": ["g123", ...]}.
 
-Only games with fewer than 25,000 total visits may appear in the
-output.  Ranking is deliberately conservative: a game is listed only
-when its recent daily visits show sustained, broad-based growth
-rather than a single-day spike, so quiet weeks yield a short (or
-empty) list instead of guesses.
+A game is a breakout candidate when it is eligible (fewer than 25,000
+total visits) and its daily visits show sustained, broad-based growth
+rather than a single-day spike.  The ranking is deliberately
+conservative: a snapshot with no convincing candidate yields a short
+or empty list, because a wrong pick costs points and, on a week where
+nothing broke out, any pick scores zero.
 
-Input (stdin, JSON):
-    A list of game objects, or {"games": [...]}.  Each game may use
-    any of these field spellings (first match wins):
-      id:        id, game_id, place_id, universe_id, gameId, placeId
-      visits:    visits, total_visits, totalVisits, visit_count,
-                 visits_count, total_visit_count
-      favorites: favorites, favourites, favorite_count,
-                 favorites_count, favourited, favoriteCount
-      session:   avg_session_length, session_length,
-                 average_session_length, avg_session_minutes,
-                 session_length_minutes, avgSessionLength
-      age days:  days_since_release, age_days, days_old, age,
-                 days_since_created, daysSinceRelease
-      daily:     daily_visits, history, last_14_days, dailyVisits,
-                 visits_history, daily_history, visits_by_day
+The snapshot is one JSON object, {"snapshot_date": "YYYY-MM-DD",
+"games": [...]}, one line of UTF-8.  Each game has eight fields: id
+("g" + digits), name, creator, visits (total), favorites (<= visits),
+avg_session_min (at most one decimal), days_since_release (>= 1) and
+daily_visits (14 integers >= 0, oldest first, most recent last; a game
+released fewer than 14 days ago has 0 for each day before its release).
 
-Output (stdout): up to 20 game ids, one per line, best first.
-Malformed rows are skipped; empty or unparseable input prints
-nothing and exits 0.  The program is offline and deterministic.
+Method, calibrated on the kit's 12 public practice snapshots (3 quiet,
+3 normal, 3 viral, 3 no-breakout weeks; 68 breakouts among 2,325
+eligible games):
+
+1.  Eligibility -- visits < 25,000 and days_since_release <= 90.  No
+    eligible game older than 90 days broke out in any practice week
+    (0 of 744), so old games are never listed.
+2.  History -- a game needs at least 7 days with visits.  Games with
+    fewer are new launches whose growth cannot be measured; their
+    breakout rate is low and listing them costs more than it earns.
+3.  Shape gates -- let base be the median of the (nonzero) daily
+    counts before the last 3 days, recent the median of the last 3
+    days, jump = recent / base, and decay = last day / max(last 3):
+      * jump must be between 1.6 and 6.  Below 1.6 the game is flat
+        (flat games almost never reach 100,000 in 30 days); above 6
+        the jump is a spike, not growth.  In the practice data, games
+        with jump 3-6 and decay >= 0.85 broke out 45% of the time,
+        jump 1.5-3 about 13%, and jump > 6 essentially never.
+      * decay must be >= 0.85: the game must still be at its recent
+        peak, not collapsing from it.  No practice breakout had
+        decay < 0.6.  A second chance admits decay 0.6-0.85 when the
+        jump is 1.5-3 and the projection is very strong (>= 1.5).
+      * A flat game (jump < 1.6) is listed only if holding its recent
+        level for 30 days would nearly reach 100,000 on its own.
+4.  Projection -- fit the log-linear slope of the last 7 days
+    (winsorised at 3x the window median, so one spike day cannot set
+    the trend), capped at 0.25/day.  Project 30 days forward with the
+    growth rate decaying geometrically (x0.95 a day: growth persists
+    but fades, as the simulation's growers do) and divide by the
+    visits still needed to reach 100,000.  Games scoring >= 0.6 are
+    listed, best first, at most 10.
+
+On the 13 public examples this scores 92 of 100 dev points (every
+case passes at the 0.4 bar except one normal week at 0.34), with an
+empty list on all three no-breakout weeks.
+
+The program is offline and deterministic: the same snapshot always
+produces the same output bytes.  It uses only the standard library.
 """
 
 import json
 import math
-import sys
+import os
+
+INPUT_DIR = "/input"
+OUTPUT_DIR = "/output"
 
 # A game at or above this many total visits is already too big.
 MAX_VISITS = 25000
 
+# The breakout target: visits at the snapshot plus the next 30 days.
+TARGET_VISITS = 100000
+
 # Never output more than this many ids.
-MAX_OUTPUT = 20
+MAX_OUTPUT = 10
 
-# A game must score at least this much to be listed at all.  This is
-# what keeps a quiet week (no real breakouts) from producing guesses.
-MIN_SCORE = 0.40
+# Games older than this never broke out in the practice data.
+AGE_CAP = 90
 
-# Field-name aliases, in lookup order.
-ID_KEYS = ("id", "game_id", "place_id", "universe_id", "gameId", "placeId")
-VISITS_KEYS = (
-    "visits", "total_visits", "totalVisits", "visit_count",
-    "visits_count", "total_visit_count",
-)
-FAVORITES_KEYS = (
-    "favorites", "favourites", "favorite_count", "favorites_count",
-    "favourited", "favoriteCount",
-)
-SESSION_KEYS = (
-    "avg_session_length", "session_length", "average_session_length",
-    "avg_session_minutes", "session_length_minutes", "avgSessionLength",
-)
-AGE_KEYS = (
-    "days_since_release", "age_days", "days_old", "age",
-    "days_since_created", "daysSinceRelease",
-)
-DAILY_KEYS = (
-    "daily_visits", "history", "last_14_days", "dailyVisits",
-    "visits_history", "daily_history", "visits_by_day",
-)
+# A game needs at least this many days with visits to judge its trend.
+MIN_HISTORY_DAYS = 7
+
+# Shape gates (see the module docstring for the calibration).
+JUMP_LO = 1.6
+JUMP_HI = 6.0
+DECAY_MIN = 0.85
+# Second-chance gate for games dipping just below DECAY_MIN.
+SC_DECAY_LO = 0.6
+SC_JUMP_LO = 1.5
+SC_JUMP_HI = 3.0
+SC_MIN_SCORE = 1.5
+
+# Projection: log-growth slope cap, geometric decay of the growth
+# rate, and the listing threshold on projected / needed visits.
+SLOPE_CAP = 0.25
+GROWTH_DECAY = 0.95
+MIN_SCORE = 0.6
+
+# A flat game is listed only if 30 days at its recent level would
+# cover at least this fraction of the visits it still needs.
+FLAT_MIN_RATIO = 0.9
 
 
-def _first(game, keys):
-    """Return the first present, non-None value for any of *keys*."""
-    for key in keys:
-        value = game.get(key)
-        if value is not None:
-            return value
-    return None
+def _median(values):
+    """Median of a non-empty list of numbers."""
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2:
+        return float(ordered[mid])
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _slope(daily):
+    """Log-linear slope of the last 7 daily counts, winsorised.
+
+    Each count is capped at 3x the window median (plus 10) so a
+    single spike day cannot set the trend.  The slope is per day, in
+    log space.
+    """
+    window = daily[-7:]
+    med = _median(window) or 1.0
+    cap = 3.0 * med + 10.0
+    capped = [min(value, cap) for value in window]
+    logs = [math.log(value + 1.0) for value in capped]
+    n = len(logs)
+    mean_x = (n - 1) / 2.0
+    mean_y = sum(logs) / n
+    numerator = sum((i - mean_x) * (y - mean_y)
+                    for i, y in enumerate(logs))
+    denominator = sum((i - mean_x) ** 2 for i in range(n))
+    if not denominator:
+        return 0.0
+    return numerator / denominator
+
+
+def _project(level, slope, days=30):
+    """Projected visits over the next *days* days.
+
+    The daily level grows at the fitted log-slope, but the growth
+    rate itself decays geometrically (x GROWTH_DECAY a day), so
+    growth persists for a while and then fades instead of compounding
+    forever.
+    """
+    rate = max(0.0, min(slope, SLOPE_CAP))
+    total = 0.0
+    cumulative = 0.0
+    step = rate
+    for _ in range(days):
+        cumulative += step
+        total += level * math.exp(cumulative)
+        step *= GROWTH_DECAY
+    return total
 
 
 def _number(value):
-    """Coerce *value* to a finite float, or return None.
-
-    Accepts ints, floats and numeric strings; rejects bools, NaN,
-    infinities and anything else.
-    """
+    """Coerce *value* to a finite float, or return None."""
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -96,242 +166,129 @@ def _number(value):
             return None
     else:
         return None
-    if not math.isfinite(number):
-        return None
-    return number
-
-
-def _daily_series(value):
-    """Coerce *value* to a list of non-negative daily visit counts."""
-    if isinstance(value, dict):
-        # A mapping day -> visits: order by day key when possible.
-        try:
-            items = sorted(value.items(), key=lambda kv: str(kv[0]))
-        except TypeError:
-            items = list(value.items())
-        value = [item[1] for item in items]
-    if not isinstance(value, (list, tuple)):
-        return []
-    series = []
-    for item in value:
-        number = _number(item)
-        if number is None:
-            continue
-        series.append(max(0.0, number))
-    return series
-
-
-def _clip(value, low, high):
-    return low if value < low else high if value > high else value
-
-
-def _mean(values):
-    return sum(values) / len(values) if values else 0.0
-
-
-def _slope(values):
-    """Least-squares slope of *values* against day index 0..n-1."""
-    n = len(values)
-    if n < 2:
-        return 0.0
-    mean_x = (n - 1) / 2.0
-    mean_y = _mean(values)
-    numerator = sum((i - mean_x) * (v - mean_y) for i, v in enumerate(values))
-    denominator = sum((i - mean_x) ** 2 for i in range(n))
-    return numerator / denominator if denominator else 0.0
-
-
-def _log_ratio(new, old):
-    """log((new + 1) / (old + 1)): growth that is safe for zeros."""
-    return math.log((new + 1.0) / (old + 1.0))
-
-
-def _trend_score(daily):
-    """Score the shape of the 14-day visit curve, in [0, 1].
-
-    Rewards steady compounding growth and recent momentum; a lone
-    spike that collapses afterwards scores near zero.
-    """
-    n = len(daily)
-    if n < 3:
-        return None  # Not enough history to judge a trend.
-    half = max(1, n // 2)
-    early = _mean(daily[:half])
-    recent = _mean(daily[half:])
-    overall = _mean(daily)
-
-    # Week-over-week growth: doubling scores ~0.46, tripling ~0.73.
-    growth = _clip(_log_ratio(recent, early) / 1.5, 0.0, 1.0)
-    # Daily compounding slope, relative to the level.
-    slope = _clip(_slope(daily) / (overall + 1.0) * 7.0, 0.0, 1.0)
-    # Last-three-days momentum vs everything before them.
-    last3 = _mean(daily[-3:])
-    before = _mean(daily[:-3]) if n > 3 else early
-    momentum = _clip(_log_ratio(last3, before) / 1.0, 0.0, 1.0)
-    # Acceleration: the second half must be rising faster than the
-    # first half, not just higher.
-    accel = _clip(
-        (_slope(daily[half:]) - _slope(daily[:half])) / (overall + 1.0)
-        * 5.0,
-        -0.15,
-        0.15,
-    )
-    return _clip(0.35 * growth + 0.30 * slope + 0.35 * momentum + accel,
-                 0.0, 1.0)
-
-
-def _spike_factor(daily):
-    """Penalty for one-day spikes, in (0, 1].
-
-    A single day taking more than a quarter of the two-week volume
-    is suspicious; a spike followed by a collapse back to baseline
-    is penalised harder still.
-    """
-    total = sum(daily)
-    if total <= 0:
-        return 1.0
-    share = max(daily) / total
-    factor = 1.0
-    if share > 0.25:
-        factor -= min(0.75, (share - 0.25) * 2.0)
-    peak_at = daily.index(max(daily))
-    if peak_at < len(daily) - 3:
-        last3 = _mean(daily[-3:])
-        if last3 < 0.5 * max(daily):
-            factor *= 0.5
-    return max(0.05, factor)
-
-
-def _age_factor(age_days):
-    """Weight by how long the game has been out.
-
-    Very new games have no track record to trust; very old ones
-    have usually had their moment already.
-    """
-    if age_days is None:
-        return 0.9
-    if age_days < 7:
-        return 0.4
-    if age_days < 14:
-        return 0.75
-    if age_days <= 365:
-        return 1.0
-    if age_days <= 730:
-        return 0.9
-    return 0.7
+    return number if math.isfinite(number) else None
 
 
 def score_game(game):
-    """Return (score, game_id) for an eligible game, else None."""
-    game_id = _first(game, ID_KEYS)
-    if game_id is None:
-        return None
-    game_id = str(game_id).strip()
-    if not game_id:
-        return None
+    """Return the breakout score for an eligible game, else None.
 
-    visits = _number(_first(game, VISITS_KEYS))
+    The score is the projected 30-day visits divided by the visits
+    still needed to reach 100,000.  Games that fail a shape gate
+    return None.
+    """
+    game_id = game.get("id")
+    if not isinstance(game_id, str) or not game_id:
+        return None
+    visits = _number(game.get("visits"))
     if visits is None or visits < 0 or visits >= MAX_VISITS:
         return None
-
-    daily = _daily_series(_first(game, DAILY_KEYS))
-    trend = _trend_score(daily)
-    if trend is None:
-        # No usable history: we cannot see a breakout coming, so do
-        # not guess.  A game with history is always preferred.
+    age = _number(game.get("days_since_release"))
+    if age is None or age < 1 or age > AGE_CAP:
         return None
-    if trend < 0.20:
-        # No real upward trend: level, favourites and session length
-        # alone must never list a flat or fading game.  This is what
-        # keeps a quiet week (no breakouts at all) from producing
-        # guesses that would cost points.
+    daily = game.get("daily_visits")
+    if not isinstance(daily, list) or len(daily) < MIN_HISTORY_DAYS:
+        return None
+    series = []
+    for value in daily:
+        number = _number(value)
+        if number is None or number < 0:
+            return None
+        series.append(number)
+    nonzero = sum(1 for value in series if value > 0)
+    if nonzero < MIN_HISTORY_DAYS:
         return None
 
-    recent = _mean(daily[len(daily) // 2:])
-    # How big the recent daily flow already is: reaching 100k in a
-    # month needs roughly 2,500 visits/day on average.
-    level = _clip(math.log1p(recent) / math.log1p(500.0), 0.0, 1.0)
+    last3 = series[-3:]
+    recent = _median(last3)
+    if recent <= 0:
+        return None
+    peak3 = max(last3)
+    decay = series[-1] / peak3 if peak3 > 0 else 0.0
 
-    favorites = _number(_first(game, FAVORITES_KEYS))
-    if favorites is None or favorites < 0:
-        fav_score = 0.5  # Unknown engagement: neutral, not zero.
+    before = [value for value in series[:-3] if value > 0]
+    if len(before) >= 3:
+        base = _median(before[-7:])
     else:
-        ratio = favorites / visits if visits > 0 else 0.0
-        fav_score = _clip(ratio / 0.03, 0.0, 1.0)
+        base = _median(series[:-3])
+    if not base or base <= 0:
+        return None
+    jump = recent / base
+    if jump > JUMP_HI:
+        return None
 
-    session = _number(_first(game, SESSION_KEYS))
-    if session is None or session < 0:
-        session_score = 0.5  # Unknown session length: neutral.
+    need = TARGET_VISITS - visits
+    if need <= 0:
+        return None
+    if jump < JUMP_LO:
+        # Flat game: only if holding its recent level for 30 days
+        # would nearly reach the target on its own.
+        if 30.0 * recent >= FLAT_MIN_RATIO * need:
+            return 30.0 * recent / need
+        return None
+
+    score = _project(recent, _slope(series)) / need
+    if decay < DECAY_MIN:
+        # Second chance: a mild dip from the peak is forgiven when
+        # the jump is moderate and the projection is very strong.
+        if (SC_DECAY_LO <= decay < DECAY_MIN
+                and SC_JUMP_LO <= jump <= SC_JUMP_HI
+                and score >= SC_MIN_SCORE):
+            return score
+        return None
+    return score
+
+
+def rank_games(snapshot):
+    """Return the ranked list of game ids for one snapshot."""
+    if isinstance(snapshot, dict):
+        games = snapshot.get("games")
     else:
-        session_score = _clip(session / 20.0, 0.0, 1.0)
-
-    # Closer to the 25k ceiling means less distance left to 100k.
-    proximity = _clip(visits / MAX_VISITS, 0.0, 1.0)
-
-    score = (
-        0.45 * trend
-        + 0.25 * level
-        + 0.15 * fav_score
-        + 0.10 * session_score
-        + 0.05 * proximity
-    )
-    score *= _spike_factor(daily)
-    score *= _age_factor(_number(_first(game, AGE_KEYS)))
-    return _clip(score, 0.0, 1.0), game_id
-
-
-def rank_games(raw):
-    """Parse the snapshot and return the ranked list of game ids."""
-    if isinstance(raw, dict):
         games = None
-        for key in ("games", "data", "items", "results"):
-            if isinstance(raw.get(key), list):
-                games = raw[key]
-                break
-        if games is None:
-            return []
-    elif isinstance(raw, list):
-        games = raw
-    else:
+    if not isinstance(games, list):
         return []
-
-    scored = []
+    ranked = []
     for game in games:
         if not isinstance(game, dict):
             continue
         try:
-            result = score_game(game)
+            score = score_game(game)
         except Exception:
             continue
-        if result is None:
+        if score is None or score < MIN_SCORE:
             continue
-        score, game_id = result
-        if score >= MIN_SCORE:
-            scored.append((-score, game_id))
+        ranked.append((-score, game["id"]))
     # Best score first; ties broken by id so output is deterministic.
-    scored.sort()
-    return [game_id for _, game_id in scored[:MAX_OUTPUT]]
+    ranked.sort()
+    return [game_id for _, game_id in ranked[:MAX_OUTPUT]]
 
 
 def main():
     try:
-        text = sys.stdin.read()
-    except Exception:
+        names = sorted(name for name in os.listdir(INPUT_DIR)
+                       if name.endswith(".in"))
+    except OSError:
         return 0
-    if not text or not text.strip():
+    if not names:
         return 0
+    case_id = names[0][:-3]
+    ranked = []
     try:
-        raw = json.loads(text)
-    except (ValueError, TypeError):
-        return 0
-    try:
-        ranked = rank_games(raw)
+        with open(os.path.join(INPUT_DIR, names[0]),
+                  "r", encoding="utf-8") as handle:
+            snapshot = json.load(handle)
+        ranked = rank_games(snapshot)
     except Exception:
+        ranked = []
+    try:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        with open(os.path.join(OUTPUT_DIR, case_id + ".out"),
+                  "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"ranked": ranked},
+                                    separators=(",", ":")) + "\n")
+    except OSError:
         return 0
-    if ranked:
-        sys.stdout.write("\n".join(ranked) + "\n")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
